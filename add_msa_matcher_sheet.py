@@ -584,7 +584,11 @@ def update_app_properties(app_xml: bytes, sheet_names: list[str]) -> bytes:
     root = ET.fromstring(app_xml)
     heading_pairs = root.find(f"{{{EXT_PROPS_NS}}}HeadingPairs/{{{VT_NS}}}vector")
     if heading_pairs is not None and len(heading_pairs) >= 2:
-        heading_pairs[1].text = str(len(sheet_names))
+        heading_pairs[1].text = None
+        count_node = heading_pairs[1].find(f"{{{VT_NS}}}i4")
+        if count_node is None:
+            count_node = ET.SubElement(heading_pairs[1], f"{{{VT_NS}}}i4")
+        count_node.text = str(len(sheet_names))
     titles = root.find(f"{{{EXT_PROPS_NS}}}TitlesOfParts/{{{VT_NS}}}vector")
     if titles is not None:
         titles.attrib["size"] = str(len(sheet_names))

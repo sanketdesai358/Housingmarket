@@ -118,6 +118,16 @@ class CensusConfig:
     url: str
 
 
+@dataclass(frozen=True)
+class ZillowSalesConfig:
+    sheet_name: str
+    metric: str
+    section: str
+    data_type: str
+    geography: str
+    url: str
+
+
 METRICS: tuple[MetricConfig, ...] = (
     MetricConfig(
         sheet_name="SFR Home Prices",
@@ -318,6 +328,17 @@ CENSUS_METRICS: tuple[CensusConfig, ...] = (
     ),
 )
 
+ZILLOW_SALES_METRICS: tuple[ZillowSalesConfig, ...] = (
+    ZillowSalesConfig(
+        sheet_name="Zillow Sales",
+        metric="Zillow Sales",
+        section="Sales",
+        data_type="Sales Count Nowcast, All Homes, Monthly",
+        geography="Metro & U.S.",
+        url="https://files.zillowstatic.com/research/public_csvs/sales_count_now/Metro_sales_count_now_uc_sfrcondo_month.csv",
+    ),
+)
+
 
 BASE_COLUMNS = [
     "RegionName",
@@ -515,6 +536,23 @@ CENSUS_PERMITS_COLUMNS = [
     "T12 Total Permits / Population",
 ]
 
+ZILLOW_SALES_COLUMNS = [
+    "MSA",
+    "Current T12 Sales",
+    "Existing Sales 3yrs Ago",
+    "% Change vs 3yrs Ago",
+    "Existing Sales 5yrs Ago",
+    "% Change vs 5yrs Ago",
+    "Existing Sales 10yrs Ago",
+    "% Change vs 10yrs Ago",
+]
+
+ZILLOW_SALES_LOOKBACKS = {
+    "Existing Sales 3yrs Ago": 36,
+    "Existing Sales 5yrs Ago": 60,
+    "Existing Sales 10yrs Ago": 120,
+}
+
 MOODY_ZILLOW_ALIAS_MAP = {
     "New York Metro, NY": ["New York, NY"],
     "San Bernardino/Riverside, CA": ["Riverside, CA"],
@@ -708,6 +746,75 @@ def build_top_msa_reference(raw: pd.DataFrame) -> pd.DataFrame:
     reference = top[["RegionID", "RegionName", "SizeRank"]].sort_values("SizeRank").reset_index(drop=True)
     reference["MatchName"] = reference["RegionName"].map(normalize_msa_name)
     return reference
+
+
+def trailing_12_sum_ending(values: pd.Series, end_date: pd.Timestamp) -> object:
+    window = values[values.notna() & (values.index <= end_date)].tail(12)
+    if len(window) != 12:
+        return NA
+    return float(window.sum())
+
+
+def historical_t12_sum(values: pd.Series, latest_date: pd.Timestamp, months_back: int) -> object:
+    target_date = latest_date - pd.DateOffset(months=months_back)
+    eligible = values[values.notna() & (values.index <= target_date)]
+    if eligible.empty:
+        return NA
+    return trailing_12_sum_ending(values, eligible.index[-1])
+
+
+def build_zillow_sales_sheet(
+    raw: pd.DataFrame,
+    config: ZillowSalesConfig,
+    top_msa_reference: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    date_columns = detect_date_columns(raw.columns)
+    if not date_columns:
+        raise ValueError(f"No monthly date columns found for {config.metric}.")
+
+    df = raw.copy()
+    df["RegionID"] = pd.to_numeric(df["RegionID"], errors="coerce")
+    lookup = df.set_index("RegionID", drop=False)
+    date_index = pd.to_datetime(date_columns, format="%Y-%m-%d")
+    rows: list[dict[str, object]] = []
+
+    for _, msa in top_msa_reference.iterrows():
+        region_id = msa["RegionID"]
+        region_name = msa["RegionName"]
+        if pd.isna(region_id) or region_id not in lookup.index:
+            rows.append({column: NA for column in ZILLOW_SALES_COLUMNS} | {"MSA": region_name})
+            continue
+
+        source_row = lookup.loc[region_id]
+        if isinstance(source_row, pd.DataFrame):
+            source_row = source_row.iloc[0]
+        values = pd.to_numeric(source_row[date_columns], errors="coerce")
+        values.index = date_index
+        valid = values.dropna()
+        if valid.empty:
+            rows.append({column: NA for column in ZILLOW_SALES_COLUMNS} | {"MSA": region_name})
+            continue
+
+        latest_date = valid.index[-1]
+        current = trailing_12_sum_ending(values, latest_date)
+        out = {"MSA": region_name, "Current T12 Sales": current}
+        for column_name, months_back in ZILLOW_SALES_LOOKBACKS.items():
+            prior = historical_t12_sum(values, latest_date, months_back)
+            out[column_name] = prior
+            out[column_name.replace("Existing Sales", "% Change vs")] = pct_change(current, prior)
+        rows.append(out)
+
+    summary = pd.DataFrame(rows, columns=ZILLOW_SALES_COLUMNS)
+    stats = {
+        "date_columns": len(date_columns),
+        "earliest_date": date_columns[0],
+        "latest_dataset_date": date_columns[-1],
+        "raw_rows": len(raw),
+        "output_rows": len(summary),
+        "missing_values": int((summary == NA).sum().sum()),
+        "us_rows_in_output": int(summary["MSA"].astype(str).str.lower().eq("united states").sum()),
+    }
+    return summary, stats
 
 
 def build_affordability_sheet(
@@ -1281,7 +1388,7 @@ def build_census_permits_sheet(config: CensusConfig) -> tuple[pd.DataFrame, dict
 
 
 def build_raw_data_index(
-    configs: tuple[MetricConfig | AffordabilityConfig | RedfinConfig | RedfinInvestorConfig | RedfinMetroOnlyConfig | MoodyConfig | CensusConfig, ...],
+    configs: tuple[MetricConfig | AffordabilityConfig | RedfinConfig | RedfinInvestorConfig | RedfinMetroOnlyConfig | MoodyConfig | CensusConfig | ZillowSalesConfig, ...],
     stats_by_metric: dict[str, dict[str, object]],
     download_timestamp: str,
 ) -> pd.DataFrame:
@@ -1348,10 +1455,12 @@ def build_data_dictionary() -> pd.DataFrame:
         ("T12 Multifamily Permits", "Trailing 12-month sum of Census current-month 5 Units or More permit counts."),
         ("T12 Total Permits", "T12 SFR Permits plus T12 Multifamily Permits."),
         ("T12 Permits / Population", "Trailing 12-month permit count divided by the matched 2025 Census population estimate."),
+        ("Current T12 Sales", "Zillow Sales Count Nowcast trailing 12-month sum ending at the latest available monthly observation for the MSA."),
+        ("Existing Sales N Ago", "Zillow Sales Count Nowcast trailing 12-month sum ending approximately N years before the latest available monthly observation."),
     ]
     metric_definitions = [
         (config.metric, f"{config.section}: {config.data_type}; Geography: {config.geography}.")
-        for config in METRICS + AFFORDABILITY_METRICS + REDFIN_METRICS + REDFIN_INVESTOR_METRICS + REDFIN_METRO_ONLY_METRICS + MOODY_METRICS + CENSUS_METRICS
+        for config in METRICS + AFFORDABILITY_METRICS + REDFIN_METRICS + REDFIN_INVESTOR_METRICS + REDFIN_METRO_ONLY_METRICS + MOODY_METRICS + CENSUS_METRICS + ZILLOW_SALES_METRICS
     ]
     return pd.DataFrame(definitions + metric_definitions, columns=["Term", "Definition"])
 
@@ -1382,6 +1491,7 @@ def build_assumptions(download_timestamp: str, unresolved_urls: list[str]) -> pd
             ("Census geography", "Census permit rows are kept as the output row set. They are matched only to Census population names, not to Zillow MSAs."),
             ("Census matching methodology", "Census population names are normalized by removing leading dots, the Metro Area suffix, and extra whitespace before matching to permit metro names. Permit rows without an explicit 2025 Census metro population match are excluded."),
             ("Census T12 methodology", "T12 permit values sum current-month permit counts across the 12 latest monthly files. SFR equals 1 Unit plus 2 Units plus 3 and 4 Units; multifamily equals 5 Units or More."),
+            ("Zillow sales methodology", "Zillow Sales uses Sales Count Nowcast monthly metro data. Current and historical sales values are trailing 12-month sums, not single-month values."),
             ("Max drawdown methodology", "Calculated only for SFR Home Prices, SFR Rents, and MFR Rents as the minimum Current Value / Running Prior Peak Value - 1 over the full available time series."),
             ("Why N/A appears", "N/A appears when a source does not provide a metadata field, a metric value is missing, the requested lookback observation is unavailable, or a percent change cannot be calculated."),
             ("ZORI vs ZORDI", "SFR Rents and MFR Rents use ZORI CSV paths. ZORDI files are not used."),
@@ -1569,6 +1679,21 @@ def format_workbook(path: Path, metric_formats: dict[str, str]) -> None:
                 elif column_name in ratio_columns:
                     for row in range(2, max_row + 1):
                         ws.cell(row, column).number_format = "0.00%"
+        elif ws.title == "Zillow Sales":
+            header_lookup = {cell.value: cell.column for cell in ws[1]}
+            max_row = ws.max_row
+            for column_name, column in header_lookup.items():
+                if column_name == "MSA":
+                    continue
+                column_letter = get_column_letter(column)
+                range_ref = f"{column_letter}2:{column_letter}{max_row}"
+                if str(column_name).startswith("% Change"):
+                    for row in range(2, max_row + 1):
+                        ws.cell(row, column).number_format = "0.0%"
+                    add_percent_change_color_scale(ws, range_ref)
+                else:
+                    for row in range(2, max_row + 1):
+                        ws.cell(row, column).number_format = "#,##0"
 
     for sheet_name in ["Raw_Data_Index", "Data_Dictionary", "Assumptions"]:
         if sheet_name in wb.sheetnames:
@@ -1754,6 +1879,24 @@ def validate_workbook(path: Path) -> list[str]:
             issues.append(f"Census Permits ratio mismatches: {ratio_mismatches[:5]}.")
     else:
         issues.append("Census Permits sheet is missing.")
+    if "Zillow Sales" in wb.sheetnames:
+        ws = wb["Zillow Sales"]
+        headers = [cell.value for cell in ws[1]]
+        if headers != ZILLOW_SALES_COLUMNS:
+            issues.append(f"Zillow Sales columns are {headers}.")
+        row_count = ws.max_row - 1
+        if row_count > TOP_N:
+            issues.append(f"Zillow Sales has {row_count} rows.")
+        if row_count <= 0:
+            issues.append("Zillow Sales has no data rows.")
+        msa_col = headers.index("MSA") + 1 if "MSA" in headers else 1
+        us_rows = [
+            row
+            for row in range(2, ws.max_row + 1)
+            if str(ws.cell(row, msa_col).value).lower() == "united states"
+        ]
+        if us_rows:
+            issues.append(f"Zillow Sales includes United States rows: {us_rows}.")
     return issues
 
 
@@ -1767,6 +1910,7 @@ def main() -> None:
     redfin_metro_only_frames: dict[str, pd.DataFrame] = {}
     moody_frames: dict[str, pd.DataFrame] = {}
     census_frames: dict[str, pd.DataFrame] = {}
+    zillow_sales_frames: dict[str, pd.DataFrame] = {}
     stats_by_metric: dict[str, dict[str, object]] = {}
     failures: list[str] = []
     top_msa_reference: pd.DataFrame | None = None
@@ -1912,8 +2056,26 @@ def main() -> None:
     if failures:
         raise RuntimeError("One or more Census datasets failed: " + " | ".join(failures))
 
+    for config in ZILLOW_SALES_METRICS:
+        try:
+            raw = pd.read_csv(config.url)
+            frame, stats = build_zillow_sales_sheet(raw, config, top_msa_reference)
+            zillow_sales_frames[config.sheet_name] = frame
+            stats_by_metric[config.metric] = stats
+            print(
+                f"Downloaded {config.metric}: raw rows={stats['raw_rows']}, "
+                f"output rows={stats['output_rows']}, latest CSV month={stats['latest_dataset_date']}, "
+                f"N/A cells={stats['missing_values']}"
+            )
+        except Exception as exc:
+            failures.append(f"{config.metric}: {exc}")
+            print(f"FAILED {config.metric}: {exc}")
+
+    if failures:
+        raise RuntimeError("One or more Zillow Sales datasets failed: " + " | ".join(failures))
+
     raw_index = build_raw_data_index(
-        METRICS + AFFORDABILITY_METRICS + REDFIN_METRICS + REDFIN_INVESTOR_METRICS + REDFIN_METRO_ONLY_METRICS + MOODY_METRICS + CENSUS_METRICS,
+        METRICS + AFFORDABILITY_METRICS + REDFIN_METRICS + REDFIN_INVESTOR_METRICS + REDFIN_METRO_ONLY_METRICS + MOODY_METRICS + CENSUS_METRICS + ZILLOW_SALES_METRICS,
         stats_by_metric,
         download_timestamp,
     )
@@ -1935,6 +2097,8 @@ def main() -> None:
             moody_frames[config.sheet_name].to_excel(writer, sheet_name=config.sheet_name, index=False)
         for config in CENSUS_METRICS:
             census_frames[config.sheet_name].to_excel(writer, sheet_name=config.sheet_name, index=False)
+        for config in ZILLOW_SALES_METRICS:
+            zillow_sales_frames[config.sheet_name].to_excel(writer, sheet_name=config.sheet_name, index=False)
         raw_index.to_excel(writer, sheet_name="Raw_Data_Index", index=False)
         dictionary.to_excel(writer, sheet_name="Data_Dictionary", index=False)
         assumptions.to_excel(writer, sheet_name="Assumptions", index=False)
